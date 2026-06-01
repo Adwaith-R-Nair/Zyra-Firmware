@@ -20,12 +20,14 @@
 #include "websocket_client.h"
 #include "display.h"
 
+#define CAPTURE_SAMPLE_RATE 16000
+
 static const char* TAG = "ZYRA";
 
 // ── Configuration ─────────────────────────────────
-#define WIFI_SSID      "your_wifi_ssid"
-#define WIFI_PASSWORD  "your_wifi_password"
-#define SERVER_IP      "192.168.1.XXX"
+#define WIFI_SSID      "AirFiber-Renjesh"
+#define WIFI_PASSWORD  "Kunjuaadi23"
+#define SERVER_IP      "192.168.31.26"
 #define SERVER_PORT    8765
 
 // ── WiFi event group ──────────────────────────────
@@ -117,50 +119,192 @@ static void zyra_task(void* param) {
         return;
     }
 
-    ESP_LOGI(TAG, "Server connected — sending test");
+    ESP_LOGI(TAG, "ZYRA ready — speak to interact");
 
-    // Send a test text message to server
-    // This tests the full pipeline without mic
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    // ── VAD settings ──────────────────────────────
+    #define VAD_SPEECH_THRESHOLD  12000
+    #define VAD_SILENCE_THRESHOLD 8000
+    #define VAD_SILENCE_FRAMES    30
+    #define VAD_MIN_SPEECH_FRAMES 40
 
-    // For now send a hardcoded test audio
-    // We'll replace this with real mic capture
-    // once GDMA bug is fixed
-    ESP_LOGI(TAG, "Sending test query to ZYRA server");
-    g_state = DISP_PROCESSING;
-
-    // Send a JSON text query instead of audio
-    // This tests the server response pipeline
-    ws_send_status("test_query");
-
-    // Wait for response
-    int timeout = 0;
-    while (!ws_response_ready() && timeout < 300) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-        timeout++;
+    // ── Capture buffer (20 seconds max) ────────────
+    size_t   max_capture = CAPTURE_SAMPLE_RATE * 2 * 20;
+    uint8_t* capture_buf = malloc(max_capture);
+    if (!capture_buf) {
+        ESP_LOGE(TAG, "Failed to alloc capture buffer");
+        vTaskDelete(NULL);
+        return;
     }
 
-    if (ws_response_ready()) {
-        g_state = DISP_SPEAKING;
-        uint8_t* audio_data = NULL;
-        int sr   = 22050;
-        size_t len = ws_get_response(&audio_data, &sr);
-        if (audio_data && len > 0) {
-            audio_play_response(audio_data, len, sr);
+    int16_t frame[256];
+
+    while (true) {
+        // ── PHASE 1: Wait for speech to start ─────
+        g_state = DISP_IDLE;
+        ESP_LOGI(TAG, "Listening...");
+
+        bool speech_detected = false;
+        while (!speech_detected) {
+            int count = audio_read_wakenet_frame(
+                          frame, 256);
+            if (count <= 0) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+
+            int32_t peak = 0;
+            for (int i = 0; i < count; i++) {
+                int32_t v = frame[i] < 0 ?
+                            -frame[i] : frame[i];
+                if (v > peak) peak = v;
+            }
+
+            if (peak > VAD_SPEECH_THRESHOLD) {
+                speech_detected = true;
+                ESP_LOGI(TAG,
+                    "Speech detected — capturing");
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
+
+        // ── PHASE 2: Capture full utterance ───────
+        g_state = DISP_LISTENING;
+
+        size_t  captured      = 0;
+        int     silence_cnt   = 0;
+        int     speech_frames = 0;
+        bool    capturing     = true;
+
+        // Store the triggering frame first
+        for (int i = 0;
+             i < 256 && captured + 2 <= max_capture;
+             i++) {
+            capture_buf[captured++] =
+                frame[i] & 0xFF;
+            capture_buf[captured++] =
+                (frame[i] >> 8) & 0xFF;
+        }
+
+        while (capturing &&
+               captured < max_capture) {
+            int count = audio_read_wakenet_frame(
+                          frame, 256);
+            if (count <= 0) continue;
+
+            // Calculate peak
+            int32_t peak = 0;
+            for (int i = 0; i < count; i++) {
+                int32_t v = frame[i] < 0 ?
+                            -frame[i] : frame[i];
+                if (v > peak) peak = v;
+            }
+
+            // Store samples
+            for (int i = 0;
+                 i < count &&
+                 captured + 2 <= max_capture;
+                 i++) {
+                capture_buf[captured++] =
+                    frame[i] & 0xFF;
+                capture_buf[captured++] =
+                    (frame[i] >> 8) & 0xFF;
+            }
+
+            // VAD logic
+            if (peak > VAD_SPEECH_THRESHOLD) {
+                speech_frames++;
+                silence_cnt = 0;
+            } else if (peak < VAD_SILENCE_THRESHOLD) {
+                silence_cnt++;
+                if (silence_cnt >= VAD_SILENCE_FRAMES
+                    && speech_frames >=
+                       VAD_MIN_SPEECH_FRAMES) {
+                    capturing = false;
+                    ESP_LOGI(TAG,
+                        "End of speech — "
+                        "captured %d bytes",
+                        captured);
+                }
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+
+        // Too short — probably noise, ignore
+        if (speech_frames < VAD_MIN_SPEECH_FRAMES) {
+            ESP_LOGW(TAG, "Too short — ignoring");
+            continue;
+        }
+
+        // ── PHASE 3: Send to server ────────────────
+        g_state = DISP_PROCESSING;
+        ESP_LOGI(TAG,
+            "Sending %d bytes to server", captured);
+
+        esp_err_t err = ws_send_audio(
+            capture_buf, captured);
+
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Send failed");
+            g_state = DISP_IDLE;
+            continue;
+        }
+
+        // ── PHASE 4: Wait for response ─────────────
+        // ── PHASE 4: Wait for response ─────────────────
+        int timeout = 0;
+        while (!ws_response_ready() &&
+            timeout < 300) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            timeout++;
+        }
+
+        if (!ws_response_ready()) {
+            // Timeout OR no speech detected
+            // Just go back to listening — don't disconnect
+            ESP_LOGI(TAG,
+                "No response received — back to listening");
+            g_state = DISP_IDLE;
+
+            // Flush mic buffer before listening again
+            int16_t flush_buf[256];
+            for (int i = 0; i < 10; i++) {
+                audio_read_wakenet_frame(flush_buf, 256);
+            }
+            continue;  // loop back to listening
+        }
+
+        // ── PHASE 5: Play response ─────────────────
+        g_state = DISP_SPEAKING;
+
+        uint8_t* audio_data = NULL;
+        int      sr         = 22050;
+        size_t   audio_len  = ws_get_response(
+                                &audio_data, &sr);
+
+        if (audio_data && audio_len > 0) {
+            ESP_LOGI(TAG,
+                "Playing %d bytes at %dHz",
+                audio_len, sr);
+            audio_play_response(
+                audio_data, audio_len, sr);
+        }
+
         ws_free_response();
+        g_state = DISP_IDLE;
+
+        // Brief pause before listening again
+        vTaskDelay(pdMS_TO_TICKS(1500));
     }
 
-    g_state = DISP_IDLE;
-    ESP_LOGI(TAG, "Test complete");
+    free(capture_buf);
     vTaskDelete(NULL);
-}
-
+}   
 // ── App main ──────────────────────────────────────
 void app_main(void) {
     ESP_LOGI(TAG, "ZYRA starting...");
 
-    // NVS
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
         ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -168,24 +312,19 @@ void app_main(void) {
         nvs_flash_init();
     }
 
-    // Display
     display_init();
     display_update(DISP_BOOTING);
 
-    // Launch display task on Core 1
     xTaskCreatePinnedToCore(
         display_task, "Display",
         4096, NULL, 1, NULL, 1
     );
 
-    // WiFi
     display_update(DISP_CONNECTING);
     wifi_init();
 
-    // Audio pipeline
     audio_pipeline_init();
 
-    // WebSocket to ZYRA server
     ESP_LOGI(TAG, "Connecting to server...");
     esp_err_t ws_err = ws_client_init(
         SERVER_IP, SERVER_PORT);
@@ -196,7 +335,6 @@ void app_main(void) {
         return;
     }
 
-    // Launch main ZYRA task on Core 0
     xTaskCreatePinnedToCore(
         zyra_task, "ZYRA",
         16384, NULL, 5, NULL, 0

@@ -54,12 +54,27 @@ static void ws_event_handler(void* arg,
                 ESP_LOGI(TAG, "Server: %s", msg);
 
                 // Parse JSON
+                // Parse JSON
                 cJSON* json = cJSON_Parse(msg);
                 if (json) {
                     cJSON* ab = cJSON_GetObjectItem(
-                                  json, "audio_bytes");
+                                json, "audio_bytes");
                     cJSON* sr = cJSON_GetObjectItem(
-                                  json, "sample_rate");
+                                json, "sample_rate");
+                    cJSON* status_obj = cJSON_GetObjectItem(
+                                        json, "status");
+
+                    // Handle no_speech idle response
+                    if (status_obj &&
+                        cJSON_IsString(status_obj) &&
+                        strcmp(status_obj->valuestring,
+                            "idle") == 0) {
+                        ESP_LOGI(TAG,
+                            "No speech detected — staying idle");
+                        cJSON_Delete(json);
+                        free(msg);
+                        break;
+                    }
 
                     if (ab && cJSON_IsNumber(ab)) {
                         audio_expected = ab->valueint;
@@ -204,7 +219,7 @@ esp_err_t ws_send_audio(const uint8_t* data,
 
     int sent = esp_websocket_client_send_bin(
         client, (const char*)data, len,
-        pdMS_TO_TICKS(5000)
+        pdMS_TO_TICKS(15000)
     );
 
     return sent >= 0 ? ESP_OK : ESP_FAIL;
